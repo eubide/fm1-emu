@@ -235,8 +235,14 @@ impl Drop for CodeCache {
 /// JIT state kept in the Cpu.
 pub struct Jit {
     cache: CodeCache,
-    /// per block: runs counted until hot, then the compiled entry (or a failure)
-    state: Vec<Entry>,
+    /// per block: its compiled prefix once hot (`Some(None)`: it does not compile). Read on
+    /// every entry from Rust, so it holds nothing else: more blocks to a cache line
+    entries: Vec<Option<Option<Prefix>>>,
+    /// per block: the prefix to run inside a then-part or rep loop (`Prefix::inside_ok`; when
+    /// the prefix takes in an if-else block, the ops before it, compiled on their own)
+    inside: Vec<Option<Prefix>>,
+    /// per block: runs counted until hot
+    runs: Vec<u32>,
     // Boxes keep addresses embedded in generated code stable until cache reset.
     #[allow(clippy::vec_box)]
     guards: Vec<Box<RamGuard>>,
@@ -299,22 +305,13 @@ fn itab_slot(pc: u32) -> usize {
     ((pc >> 1) & ((1 << ITAB_BITS) - 1)) as usize
 }
 
-#[derive(Clone, Copy)]
-enum Entry {
-    Cold(u32),
-    /// the prefix, and the one to run inside a then-part or rep loop (`Prefix::inside_ok`; when
-    /// the prefix takes in an if-else block, the ops before it, compiled on their own)
-    Code(Prefix, Option<Prefix>),
-    No,
-}
-
 /// A block's compiled prefix.
 #[derive(Clone, Copy)]
 pub(crate) struct Prefix {
     /// the function Rust calls (`run`)
     pub code: *const u8,
-    /// the chain target
-    body: *const u8,
+    /// the chain target, as an offset from `code`
+    body: u32,
     /// instructions in it (a swapped pair is two)
     pub insns: u32,
     /// the pc after its last instruction
@@ -333,7 +330,7 @@ unsafe impl Send for Jit {}
 
 impl std::fmt::Debug for Jit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Jit({} bytes, {} blocks)", self.cache.used, self.state.len())
+        write!(f, "Jit({} bytes, {} blocks)", self.cache.used, self.entries.len())
     }
 }
 
@@ -345,17 +342,14 @@ impl Jit {
         // (the mapping first: a host that refuses it gets None before anything else is made)
         let cache = CodeCache::new(64 << 20)?;
         let itab = (0..1 << ITAB_BITS).map(itab_empty).collect();
-        Some(Jit { cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
+        Some(Jit { cache, entries: Vec::new(), inside: Vec::new(), runs: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
     }
 
     /// The dispatch result for a block that no longer needs warmup or compilation.
     #[inline]
     pub(crate) fn cached_entry(&self, id: usize, inside: bool) -> Option<Option<Prefix>> {
-        match self.state.get(id)? {
-            Entry::Code(p, q) => Some(if inside { *q } else { Some(*p) }),
-            Entry::No => Some(None),
-            Entry::Cold(_) => None,
-        }
+        let e = (*self.entries.get(id)?)?;
+        Some(if inside { e.and(self.inside[id]) } else { e })
     }
 
     #[inline]
@@ -367,10 +361,10 @@ impl Jit {
     /// Will `entry` compile block `id` on its next call? (Then `Cpu::then_of` looks for the
     /// then-part of an if-else block that ends it.)
     pub(crate) fn compiles_next(&self, id: usize) -> bool {
-        match self.state.get(id) {
+        match self.entries.get(id) {
             None => HOT <= 1,
-            Some(Entry::Cold(c)) => c + 1 >= HOT,
-            _ => false,
+            Some(None) => self.runs[id] + 1 >= HOT,
+            Some(Some(_)) => false,
         }
     }
 
@@ -382,17 +376,18 @@ impl Jit {
     /// `inside`: the prefix to run inside a then-part or rep loop (`Prefix::inside_ok`), if any.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn entry<B: Bus>(&mut self, id: usize, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: Option<&[crate::BOp]>, pc0: u32, mem: &JitMem, table: bool, inside: bool) -> Option<Prefix> {
-        if self.state.len() <= id {
-            self.state.resize(id + 1, Entry::Cold(0));
+        if self.entries.len() <= id {
+            self.entries.resize(id + 1, None);
+            self.inside.resize(id + 1, None);
+            self.runs.resize(id + 1, 0);
         }
-        match self.state[id] {
-            Entry::Code(p, q) => if inside { q } else { Some(p) },
-            Entry::No => None,
-            Entry::Cold(c) if c + 1 < HOT => {
-                self.state[id] = Entry::Cold(c + 1);
+        match self.entries[id] {
+            Some(e) => if inside { e.and(self.inside[id]) } else { e },
+            None if self.runs[id] + 1 < HOT => {
+                self.runs[id] += 1;
                 None
             }
-            Entry::Cold(_) => {
+            None => {
                 // the plain prefix; a swapped pair joins it unless its second instruction jumps
                 let plen = ops
                     .iter()
@@ -406,17 +401,15 @@ impl Jit {
                 let with_if = then.is_some();
                 let plen = plen + with_if as usize;
                 let whole = plen == ops.len() && !with_if;
-                let e = match self.compile_prefix::<B>(&ops[..plen], swaps, then.unwrap_or(&[]), pc0, mem, table, true, whole) {
-                    None => Entry::No,
-                    Some(p) if !with_if => Entry::Code(p, Some(p).filter(|p| p.inside_ok)),
+                let e = self.compile_prefix::<B>(&ops[..plen], swaps, then.unwrap_or(&[]), pc0, mem, table, true, whole);
+                self.inside[id] = match e {
+                    None => None,
+                    Some(p) if !with_if => Some(p).filter(|p| p.inside_ok),
                     // (the ops before the if-else block, for runs inside a construct)
-                    Some(p) => Entry::Code(p, self.compile_prefix::<B>(&ops[..plen - 1], swaps, &[], pc0, mem, false, false, false).filter(|q| q.inside_ok)),
+                    Some(_) => self.compile_prefix::<B>(&ops[..plen - 1], swaps, &[], pc0, mem, false, false, false).filter(|q| q.inside_ok),
                 };
-                self.state[id] = e;
-                match e {
-                    Entry::Code(p, q) => if inside { q } else { Some(p) },
-                    _ => None,
-                }
+                self.entries[id] = Some(e);
+                if inside { e.and(self.inside[id]) } else { e }
             }
         }
     }
@@ -433,14 +426,14 @@ impl Jit {
         let stops = self.stops.then_some(whole);
         let (code, body) = compile::<B>(ops, swaps, then, pc0, mem, &mut self.guards, &mut self.kept, self.profile, itab, stops)?;
         let p = self.cache.write(&code)?;
-        // SAFETY: body is a byte offset inside the code just written
-        let body = unsafe { p.add(body) };
         if listed && (table || (0x0200_0000..0x0400_0000).contains(&pc0)) {
-            self.itab[itab_slot(pc0)] = ITab { pc: pc0, _pad: 0, body: body as u64 };
+            // SAFETY: body is a byte offset inside the code just written
+            let at = unsafe { p.add(body) };
+            self.itab[itab_slot(pc0)] = ITab { pc: pc0, _pad: 0, body: at as u64 };
         }
         Some(Prefix {
             code: p,
-            body,
+            body: body as u32,
             insns: insns(ops) + then.len() as u32,
             end: pc0 + ops.iter().map(|o| o.len as u32).sum::<u32>(),
             inside_ok: !ops.iter().any(|o| (o.glue && !o.fast.reg_only()) || (o.careful && !matches!(o.fast, Fast::Swap { .. }))),
@@ -458,15 +451,16 @@ impl Jit {
 
     /// The chain target of block `id`, if it is compiled.
     pub(crate) fn body(&self, id: usize) -> Option<*const u8> {
-        match self.state.get(id) {
-            Some(Entry::Code(p, _)) => Some(p.body),
-            _ => None,
-        }
+        let p = (*self.entries.get(id)?)??;
+        // SAFETY: body is a byte offset inside the code at p.code
+        Some(unsafe { p.code.add(p.body as usize) })
     }
 
     /// Forget every compiled block (the block table was rebuilt).
     pub fn reset(&mut self) {
-        self.state.clear();
+        self.entries.clear();
+        self.inside.clear();
+        self.runs.clear();
         self.cache.used = 0;
         self.guards.clear();
         self.kept = Kept::default();
@@ -509,6 +503,12 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
     }
 }
 
+/// The instructions a call of `run` may run: their ticks ((k - 1) + extra) must all fit
+/// tick_room. A prefix longer than this leaves at its entry with none run (`compile`).
+pub(crate) fn limit<B: Bus>(bus: &B, extra: u32, cap: u32) -> u32 {
+    (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32
+}
+
 /// Run compiled code: returns the instructions executed, the chain slot of the exit taken (or
 /// null), and whether it stopped after a swapped pair with an interrupt pending (where
 /// `run_fast` stops too); cpu.pc is set. `inside`: inside a then-part or rep loop (the careful
@@ -517,8 +517,7 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
 /// # Safety
 /// `code` must come from `Jit::entry` for this bus type and the memory `mem` describes.
 pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool) -> (u32, *mut u64, bool) {
-    // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
-    let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
+    let limit = limit(bus, extra, cap);
     let mut ctx = Ctx {
         cpu: cpu as *mut Cpu,
         bus: bus as *mut B as *mut (),
