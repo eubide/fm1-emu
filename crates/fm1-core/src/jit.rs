@@ -509,6 +509,12 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
     }
 }
 
+/// The instructions a call of `run` may run: their ticks ((k - 1) + extra) must all fit
+/// tick_room. A prefix longer than this leaves at its entry with none run (`compile`).
+pub(crate) fn limit<B: Bus>(bus: &B, extra: u32, cap: u32) -> u32 {
+    (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32
+}
+
 /// Run compiled code: returns the instructions executed, the chain slot of the exit taken (or
 /// null), and whether it stopped after a swapped pair with an interrupt pending (where
 /// `run_fast` stops too); cpu.pc is set. `inside`: inside a then-part or rep loop (the careful
@@ -517,8 +523,7 @@ pub(crate) unsafe fn link(slot: *mut u64, body: *const u8) {
 /// # Safety
 /// `code` must come from `Jit::entry` for this bus type and the memory `mem` describes.
 pub(crate) unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, mem: &JitMem, extra: u32, cap: u32, inside: bool) -> (u32, *mut u64, bool) {
-    // instructions this call may run: their ticks ((k - 1) + extra) must all fit tick_room
-    let limit = (bus.tick_room() + 1).saturating_sub(extra as u64).min(1 << 30).min(cap as u64) as u32;
+    let limit = limit(bus, extra, cap);
     let mut ctx = Ctx {
         cpu: cpu as *mut Cpu,
         bus: bus as *mut B as *mut (),

@@ -825,8 +825,14 @@ impl Cpu {
                         // (inside a construct: this prefix and no further, so no chaining on)
                         let cap = if inside { (limit - n).min(insns) } else if open { budget - n } else { limit - n };
                         let entry = pc;
-                        // SAFETY: code was compiled for this bus type and memory map
-                        let (k, slot, stop) = unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) };
+                        // (a prefix that does not fit would leave with none of it run: the
+                        // interpreter runs what fits)
+                        let (k, slot, stop) = if insns <= jit::limit(bus, extra, cap) {
+                            // SAFETY: code was compiled for this bus type and memory map
+                            unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) }
+                        } else {
+                            (0, std::ptr::null_mut(), false)
+                        };
                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
                         if k > 0 {
                             n += k;
